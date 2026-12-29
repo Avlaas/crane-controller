@@ -1,0 +1,126 @@
+<!doctype html>
+<html lang="it"><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,user-scalable=no">
+<title>Crane controller</title>
+<!-- Protocollo BLE da github.com/GitMarkLab/zhiyun-crane-ble (MIT). Non ufficiale. -->
+<style>
+body{margin:0;padding:16px;background:#111;color:#eee;font:16px -apple-system,sans-serif;-webkit-user-select:none;user-select:none}
+button{font:inherit;padding:14px;border:0;border-radius:10px;background:#333;color:#eee;width:100%}
+button.on{background:#c33}button:disabled{opacity:.4}
+.g{display:grid;grid-template-columns:1fr 1fr;gap:8px;margin:10px 0}
+#pad{position:relative;width:260px;height:260px;margin:14px auto;border-radius:50%;background:#222;touch-action:none}
+#dot{position:absolute;left:100px;top:100px;width:60px;height:60px;border-radius:50%;background:#c33;pointer-events:none}
+details{margin:10px 0;background:#222;border-radius:10px;padding:12px}li{margin:6px 0}
+label{display:block;margin:8px 0}input[type=range]{width:100%}
+svg{width:22px;height:22px;vertical-align:-5px;margin-right:8px;fill:none;stroke:currentColor;stroke-width:2;stroke-linecap:round;stroke-linejoin:round}
+#bat{display:flex;align-items:center;gap:8px}meter{flex:1;height:18px}
+</style>
+<button id="con"><svg viewBox="0 0 24 24"><path d="M7 7l10 10-5 4V3l5 4L7 17"/></svg>Collega il Crane</button>
+<p id="st">Non collegato</p>
+<details><summary>Bilanciamento (motori spenti, 5 passi)</summary>
+<p>Monta tutto: obiettivo, batteria, scheda, senza copriobiettivo. Apri i blocchi degli assi e muovi piano.</p>
+<ol><li><b>Tilt, verticale:</b> punta l'obiettivo in alto. Se cade, sposta la piastra finché resta dov'è.</li>
+<li><b>Tilt, avanti/indietro:</b> camera in piano. Se cade il muso, sposta la camera indietro (e viceversa).</li>
+<li><b>Roll:</b> se pende da un lato, fai scorrere il braccio dal lato opposto.</li>
+<li><b>Pan:</b> inclina il manico di lato. Se il gruppo ruota, regola il braccio del pan.</li>
+<li><b>Verifica:</b> lascia la camera in più posizioni: deve restare quasi ferma. Poi accendi.</li></ol>
+<p>Peso: resta sotto circa 1,2 kg. Se cambi obiettivo o zoomi, ricontrolla.</p></details>
+<button id="tst">Test stabilità (5 secondi)</button><p id="res"></p>
+<div id="bat"><svg viewBox="0 0 24 24"><rect x="2" y="7" width="17" height="10" rx="2"/><path d="M22 10v4"/></svg><meter id="lvl" min="0" max="100" low="20" high="50" optimum="100" value="0"></meter><span id="pct">--</span></div>
+<div class="g">
+<button data-m="0"><svg viewBox="0 0 24 24"><path d="M3 12h18M7 8l-4 4 4 4M17 8l4 4-4 4"/></svg>Pan Follow</button><button data-m="1"><svg viewBox="0 0 24 24"><path d="M12 3v18M3 12h18M9 6l3-3 3 3M9 18l3 3 3-3M6 9l-3 3 3 3M18 9l3 3-3 3"/></svg>Follow</button>
+<button data-m="3"><svg viewBox="0 0 24 24"><rect x="5" y="11" width="14" height="9" rx="2"/><path d="M8 11V8a4 4 0 018 0v3"/></svg>Lock</button><button data-m="2"><svg viewBox="0 0 24 24"><path d="M20 12a8 8 0 11-3-6M17 2v4h4"/></svg>POV / FPV</button>
+</div>
+<button id="ctr"><svg viewBox="0 0 24 24"><circle cx="12" cy="12" r="3"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></svg>Torna in posizione centrale</button>
+<div id="pad"><div id="dot"></div></div>
+<label>Velocità joystick <input id="spd" type="range" min="10" max="100" value="50"></label>
+<label><input id="inv" type="checkbox"> Inverti su/giù</label>
+<div class="g"><button id="mon"><svg viewBox="0 0 24 24"><path d="M12 3v9M6 7a8 8 0 1012 0"/></svg>Motori ON</button><button id="moff"><svg viewBox="0 0 24 24"><path d="M12 3L2 20h20zM12 10v4M12 17h.01"/></svg>Motori OFF (reggi la camera)</button></div>
+<script>
+const SVC='0000fee9-0000-1000-8000-00805f9b34fb',BASE='d44bc439-abfd-45a2-b575-92541612960';
+let tx,dev,mode=1,x=0,y=0,flip=false,cx=0,cy=0,ticks=0,home=0,ang={},test=null,busy=false,queue=[],timer,idle=0;
+const $=id=>document.getElementById(id),say=t=>$('st').textContent=t;
+function crc(b){let c=0;for(const v of b){c^=v<<8;for(let i=0;i<8;i++)c=(c&0x8000?(c<<1)^0x1021:c<<1)&0xffff}return c}
+function frame(cmd,reg,val){const b=[6,cmd,reg,val>>8&255,val&255],c=crc(b);return [...b,c>>8,c&255]}
+async function pump(){
+  if(!tx||busy)return;
+  let data=queue.shift();
+  if(!data&&test){
+    if(Date.now()>test.end){endTest();return}
+    if(++test.n%2==0)data=frame(1,0x24,0);
+  }
+  if(!data&&home){
+    const now=Date.now(), p=ang[0x22], t=ang[0x24], fresh=a=>a&&now-a.at<700;
+    if(now>home){stopHome('Centratura interrotta: tempo scaduto');return}
+    if(++ticks%3==0) data=frame(1,ticks%6?0x22:0x24,0);
+    else{
+      const sp=(a,max=.35)=>!fresh(a)||Math.abs(a.v)<1.5?0:-Math.sign(a.v)*Math.max(.1,Math.min(max,Math.abs(a.v)/60));
+      if(fresh(p)&&fresh(t)&&Math.abs(p.v)<1.5&&Math.abs(t.v)<1.5){stopHome('Centrato');return}
+      const v=n=>Math.round(2048+n*2047), r=(flip=!flip)?[1,2]:[2,3], a=[v(sp(p,.8)),2048,v(sp(t))];
+      data=[...frame(0x10,r[0],a[r[0]-1]),...frame(0x10,r[1],a[r[1]-1])];
+    }
+  }
+  if(!data){
+    if(++ticks>=100&&!x&&!y&&!idle){ticks=0;data=frame(1,6,0)}
+  }
+  if(!data){
+    const curve=n=>Math.abs(n)<.08?0:n, ramp=(c,t)=>t===0?0:c+Math.max(-.15,Math.min(.25,t-c));
+    cx=ramp(cx,curve(x)); cy=ramp(cy,curve(y)*($('inv').checked?-1:1));
+    if(x||y)idle=6; if(!idle)return; if(!x&&!y)idle--;
+    const s=$('spd').value/100, v=n=>Math.round(2048+n*s*2047);
+    // asse 1 = pan, 3 = tilt, 2 = rollio (negato: destra = destra)
+    const a=[mode==2?2048:v(cx), 2048, mode==1?v(cy):2048];
+    const r=(flip=!flip)?[1,2]:[2,3];
+    data=[...frame(0x10,r[0],a[r[0]-1]),...frame(0x10,r[1],a[r[1]-1])];
+  }
+  busy=true;
+  try{await tx.writeValueWithoutResponse(new Uint8Array(data))}catch(e){say('Errore invio: '+e.message)}
+  busy=false;
+}
+function stopHome(msg){if(!home)return;home=0;cx=cy=0;idle=6;if(msg)say(msg)}
+function setMode(m){mode=m;queue.push(frame(0x81,0x27,m));document.querySelectorAll('[data-m]').forEach(o=>o.classList.toggle('on',+o.dataset.m==m))}
+$('ctr').onclick=()=>{if(!tx)return say('Prima collega il Crane');if(home)return stopHome('Fermato');setMode(1);ang={};home=Date.now()+25000;say('Centratura… tocca di nuovo per fermare')};
+function endTest(){const s=test.s;test=null;
+  if(s.length<8){$('res').textContent='Dati insufficienti: riprova.';return}
+  const m=s.reduce((a,b)=>a+b)/s.length, j=Math.max(...s)-Math.min(...s);
+  $('res').textContent=`Inclinazione ${m.toFixed(1)}°, oscillazione ${j.toFixed(1)}°. `+(j>1.5?'Trema: spegni e ribilancia il tilt, controlla batterie e blocchi.':Math.abs(m)>3?'Stabile ma non in piano: premi “Torna in posizione centrale” e ripeti.':'Tilt stabile.')}
+$('tst').onclick=()=>{if(!tx)return $('res').textContent='Prima collega il Crane';stopHome();release();test={end:Date.now()+5000,s:[],n:0};$('res').textContent='Tieni fermo il manico…'};
+function lost(){test=null;home=0;clearInterval(timer);tx=null;x=y=cx=cy=idle=0;queue=[];$('lvl').value=0;$('pct').textContent='--';say('Scollegato');$('con').disabled=false}
+$('con').onclick=async()=>{
+  if(!navigator.bluetooth)return say('Questo browser non ha il Bluetooth web: apri la pagina in Bluefy.');
+  try{
+    say('Ricerca…');
+    dev=await navigator.bluetooth.requestDevice({filters:[{namePrefix:'Crane'}],optionalServices:[SVC]});
+    dev.addEventListener('gattserverdisconnected',lost,{once:true});
+    const s=await (await dev.gatt.connect()).getPrimaryService(SVC);
+    tx=await s.getCharacteristic(BASE+'0');
+    const rx=await s.getCharacteristic(BASE+'1');
+    rx.addEventListener('characteristicvaluechanged',e=>{
+      const d=e.target.value;
+      if(d.byteLength>=5&&d.getUint8(1)==1&&(d.getUint8(2)==0x22||d.getUint8(2)==0x24)){ang[d.getUint8(2)]={v:d.getInt16(3)/100,at:Date.now()};if(test&&d.getUint8(2)==0x24)test.s.push(d.getInt16(3)/100)}
+      if(d.byteLength>=5&&d.getUint8(1)==1&&d.getUint8(2)==6){const V=d.getUint16(3)/100,p=Math.max(0,Math.min(100,Math.round((V-6.5)/1.9*100)));$('lvl').value=p;$('pct').textContent='~'+p+'% ('+V.toFixed(1)+' V)'}
+    });
+    await rx.startNotifications();
+    say('Collegato a '+dev.name);$('con').disabled=true;
+    timer=setInterval(pump,50);queue.push(frame(0x81,0x27,mode),frame(1,6,0));
+    document.querySelector(`[data-m="${mode}"]`).classList.add('on');
+  }catch(e){say('Non collegato: '+e.message)}
+};
+document.querySelectorAll('[data-m]').forEach(b=>b.onclick=()=>{
+  if(!tx)return say('Prima collega il Crane');
+  stopHome();setMode(+b.dataset.m);
+});
+$('mon').onclick=()=>tx&&queue.push(frame(0x81,7,1));
+$('moff').onclick=()=>{if(tx&&confirm('Stai reggendo la camera?')){home=0;x=y=0;queue.push(frame(0x81,7,0))}};
+const pad=$('pad'),dot=$('dot');
+function move(e){
+  const r=pad.getBoundingClientRect();
+  let a=(e.clientX-r.left)/130-1,b=1-(e.clientY-r.top)/130,m=Math.max(1,Math.hypot(a,b));
+  x=a/m;y=b/m;dot.style.transform=`translate(${x*100}px,${-y*100}px)`;
+}
+function release(){x=y=0;dot.style.transform=''}
+pad.onpointerdown=e=>{stopHome();pad.setPointerCapture(e.pointerId);move(e)};
+pad.onpointermove=e=>pad.hasPointerCapture(e.pointerId)&&move(e);
+pad.onpointerup=pad.onpointercancel=pad.onlostpointercapture=release;
+document.addEventListener('visibilitychange',()=>{release();stopHome()});
+</script></html>
